@@ -1,6 +1,6 @@
 # GitHub MCP Agent
 
-A read-only AI agent that answers plain-English questions about a GitHub repository. It connects an LLM (Groq) to GitHub through the **Model Context Protocol (MCP)**, using GitHub's official MCP server running in Docker.
+An AI agent that answers plain-English questions about a GitHub repository. It connects an LLM (Groq) to GitHub through the **Model Context Protocol (MCP)**, using GitHub's official MCP server running in Docker. It is **read-only by default**, with an optional **write mode** that can create an issue only after you confirm.
 
 > Example: ask "Show the last 5 commits in owner/repo" and the agent looks up the real commits on GitHub and explains them in plain English.
 
@@ -35,7 +35,9 @@ An LLM cannot look at your GitHub repositories by itself. This project gives it 
 - A Python client runs that tool on GitHub's MCP server.
 - The model reads the result and writes a short, plain-English answer.
 
-The agent is **read-only**. It can look at issues, pull requests, commits and files, but it cannot create or change anything on GitHub.
+By default the agent is **read-only**. It can look at issues, pull requests, commits and files, but it cannot create or change anything on GitHub.
+
+With the `--write` flag it can also **create a new issue**, but only on an allow-listed repository and only after you type `yes` to a confirmation prompt.
 
 ---
 
@@ -94,12 +96,23 @@ Steps 2 to 6 can repeat several times if the model needs more than one tool. The
 
 ## Safety design
 
-The agent is read-only, protected in four layers:
+### Default mode (read-only), protected in four layers
 
 1. **Server flag**: the Docker container runs with `GITHUB_READ_ONLY=1`, so the server does not offer write tools.
 2. **Token permissions**: the GitHub token is a fine-grained token with **Read-only** access to Contents, Issues and Pull requests.
 3. **Token scope**: the token is limited to selected repositories only, not your whole account.
 4. **Tool allow-list**: the client gives the model only 7 read tools, even though the server offers 27.
+
+### Write mode (`python agent.py --write`)
+
+Write mode turns off the server's read-only flag and adds one tool, `issue_write`. The client, not the model, enforces these rules in code:
+
+1. **Human confirmation**: before any write, the program prints the repo, title and body and asks `yes/no`. Anything other than `yes` or `y` cancels it.
+2. **Repository allow-list**: writing is allowed only on repos listed in `WRITE_REPOS` in `agent.py`.
+3. **Create only**: only `method: create` is allowed. Editing or closing existing issues is blocked.
+4. **Narrow token**: the token needs **Issues: Read and write** on the test repo only. Contents and Pull requests stay Read-only.
+
+The confirmation is done by the program, not by the model, so the model cannot skip it.
 
 Other safeguards:
 
@@ -107,7 +120,7 @@ Other safeguards:
 - The token expires after 30 days.
 - Tool results are cut to 6,000 characters before being sent to the model.
 
-**Tested behaviour:** when asked to "Create an issue titled test", the agent replied that it cannot create issues. The model did not even attempt a tool call, because no write tool is available to it.
+**Tested behaviour:** in the default read-only mode, when asked to "Create an issue titled test", the agent replied that it cannot create issues. The model did not even attempt a tool call, because no write tool is available to it.
 
 ---
 
@@ -127,7 +140,7 @@ Other safeguards:
 
 ```
 github-mcp-agent/
-├── agent.py           # Main agent: connects, lists tools, runs the question loop
+├── agent.py           # Main agent: read-only by default, --write enables issue creation
 ├── list_tools.py      # Helper: prints all tools the MCP server offers
 ├── list_models.py     # Helper: prints the Groq models your API key can use
 ├── requirements.txt   # Python dependencies
@@ -171,7 +184,7 @@ github-mcp-agent/
 ### Step 3: Download the project and create the secrets file
 
 ```powershell
-git clone https://github.com/Srimathi331/github-mcp-agent.git
+git clone https://github.com/YOUR_USERNAME/github-mcp-agent.git
 cd github-mcp-agent
 ```
 
@@ -255,6 +268,32 @@ You: List the open issues in YOUR_USERNAME/YOUR_REPO
 
 Type `quit` or `exit` to stop.
 
+### Write mode (create an issue)
+
+First, edit your token on GitHub and set **Issues** to **Read and write** (keep the token limited to one test repo). Add your repo to `WRITE_REPOS` in `agent.py`. Then run:
+
+```powershell
+python agent.py --write
+```
+
+The start-up line shows `MODE: WRITE`, and the model can use 8 tools. Ask for an issue in one message:
+
+```
+You: Create an issue in YOUR_USERNAME/YOUR_REPO titled "Add more facts" with the description "Add more to the facts file."
+```
+
+The program then shows a confirmation box and waits for you:
+
+```
+  ---- CONFIRM: the agent wants to create a GitHub issue ----
+  Repo : YOUR_USERNAME/YOUR_REPO
+  Title: Add more facts
+  Body : Add more to the facts file.
+  Create this issue? (yes/no):
+```
+
+Type `no` and nothing is created. Type `yes` and the issue appears on the repo's **Issues** tab. When you are done, set the token's Issues permission back to Read-only.
+
 The terminal shows each step as it happens:
 
 - `[Step 2] Model chose tool: ...` shows the tool and inputs the model picked.
@@ -326,18 +365,21 @@ The GitHub MCP server offers 27 tools in read-only mode. This agent gives the mo
 | `list_commits` | List commits on a branch |
 | `get_file_contents` | Read a file or list a folder |
 
-To allow more tools, add their names to `ALLOWED_TOOLS` in `agent.py`. Run `python list_tools.py` to see all available tools. Giving the model fewer tools keeps its choice easier and saves tokens on the free tier.
+In write mode, one more tool is added: `issue_write`, which creates a new issue (after confirmation).
+
+To allow more tools, add their names to `READ_TOOLS` in `agent.py`. Run `python list_tools.py` to see all available tools. Giving the model fewer tools keeps its choice easier and saves tokens on the free tier.
 
 ---
 
 ## Code walkthrough
 
-`agent.py` has four main parts:
+`agent.py` has these main parts:
 
-1. **Configuration**: loads the two keys from `.env`, sets the model name, the tool allow-list and the system prompt, and defines how to start the Docker server (`StdioServerParameters`).
+1. **Configuration**: loads the two keys from `.env`, reads the `--write` flag, sets the model name, the tool allow-lists, the write repo allow-list and the system prompt, and builds the Docker command (`build_server_params()` adds `GITHUB_READ_ONLY=1` unless `--write` is used).
 2. **`to_groq_tools()`**: converts MCP tool definitions into the format Groq expects. It keeps only allowed tools and shortens descriptions to 300 characters.
-3. **`ask()`**: the agent loop. It sends the question and tools to the model. If the model asks for a tool, it runs it with `session.call_tool()`, adds the result to the conversation and asks the model again. When the model answers without a tool request, that answer is returned. A tool error is passed back to the model as text instead of crashing the program.
-4. **`main()`**: starts the server, runs `initialize()` and `list_tools()`, then loops over your questions.
+3. **`check_write()` and `confirm_write()`**: the write safeguards. `check_write()` blocks any write to a repo that is not allow-listed or that is not a "create". `confirm_write()` shows the issue and asks you `yes/no`.
+4. **`ask()`**: the agent loop. It sends the question, the recent chat history and the tools to the model. If the model asks for a tool, it runs it with `session.call_tool()` (write tools go through the safeguards first), adds the result to the conversation and asks the model again. When the model answers without a tool request, that answer is returned. A tool error is passed back to the model as text instead of crashing the program.
+5. **`main()`**: starts the server, runs `initialize()` and `list_tools()`, then loops over your questions and keeps the last 10 messages as short-term memory.
 
 ---
 
@@ -345,6 +387,9 @@ To allow more tools, add their names to `ALLOWED_TOOLS` in `agent.py`. Run `pyth
 
 | Problem | Cause | Fix |
 |---|---|---|
+| `MCPError: Connection closed` on start-up | The Docker server stopped immediately, usually because Docker Desktop is not running | Open Docker Desktop, wait for "Engine running", then run again |
+| In write mode, the model asks "Is that correct?" in chat instead of showing the CONFIRM box | An older prompt let the model ask | Use the latest `agent.py`; the program asks for confirmation, not the model |
+| `Blocked: writing to ... is not allowed` | The repo is not in `WRITE_REPOS` | Add `"owner/repo"` (lowercase) to `WRITE_REPOS` in `agent.py` |
 | `docker : The term 'docker' is not recognized` | The terminal was opened before Docker was installed | Close the terminal (and VS Code), reopen it, run `docker --version` |
 | `Cannot connect to the Docker daemon` | Docker Desktop is not running | Open Docker Desktop and wait for "Engine running" |
 | `Token not found` or `Missing keys` | `.env` is missing, misnamed or in another folder | Check that `.env` is in the project folder, with the exact variable names |
@@ -360,10 +405,10 @@ To allow more tools, add their names to `ALLOWED_TOOLS` in `agent.py`. Run `pyth
 
 ## Limitations
 
-- Read-only by design. It cannot create issues, comment or edit files.
+- Read-only by default. Write mode can only create new issues on allow-listed repos. It cannot edit or close issues, comment, or change files.
 - It only sees repositories the token was granted access to.
 - Results are cut to 6,000 characters, so very large outputs are partial.
-- Each question starts fresh. The agent does not remember earlier questions.
+- Memory is short-term only: it keeps the last 10 messages of the current run and forgets everything when you quit.
 - The model can still make mistakes, so check important answers on GitHub.
 - The free Groq tier has token-per-minute limits.
 
@@ -371,8 +416,8 @@ To allow more tools, add their names to `ALLOWED_TOOLS` in `agent.py`. Run `pyth
 
 ## Future improvements
 
-- Remember earlier questions in the conversation.
-- Ask for confirmation before any future write action (for example, creating an issue).
+- Save memory between runs (long-term memory).
+- Add more confirmed write actions, such as commenting on an issue.
 - Add a simple web interface.
 - Add automatic tests with a mocked MCP server.
 - Support more tools, such as code search and release lookups.
