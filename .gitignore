@@ -1,2 +1,6 @@
+# .gitignore - a list of files and folders Git must NEVER upload to GitHub.
+
+# Your secret keys (GitHub token and Groq key). Uploading this would leak them.
 .env
+# The virtual environment folder. It is large and anyone can rebuild it with pip.
 venv/

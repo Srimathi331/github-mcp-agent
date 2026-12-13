@@ -1,3 +1,9 @@
+# requirements.txt - the Python packages this project needs.
+# Install them all at once with:  pip install -r requirements.txt
+
+# The official MCP library: lets our Python client talk to the GitHub MCP server.
 mcp
+# Reads secret keys from the .env file so they never appear in the code.
 python-dotenv
+# The Groq library: lets our code send messages to the AI model on Groq.
 groq
